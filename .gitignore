@@ -1,0 +1,5 @@
+.venv/
+videos/
+outputs/
+__pycache__/
+*.pyc

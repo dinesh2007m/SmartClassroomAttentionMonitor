@@ -49,6 +49,7 @@ class FaceState:
         # State tracking timers
         self.drowsy_start_time = None
         self.distracted_start_time = None
+        self.forward_start_time = None
         
         # Output status states
         self.is_drowsy = False
@@ -57,6 +58,8 @@ class FaceState:
         self.drowsy_duration = 0.0
         self.distracted_duration = 0.0
         self.ear = 0.0
+        self.yaw = 0.0
+        self.pitch = 0.0
 
 
 class AttentionMonitor:
@@ -78,17 +81,26 @@ class AttentionMonitor:
         os.makedirs("screenshots", exist_ok=True)
         os.makedirs("videos", exist_ok=True)
         
-        # Color Palette (BGR)
-        self.color_attentive = (100, 240, 100)   # Green (ATTENTIVE)
-        self.color_distracted = (80, 180, 240)   # Amber/Orange (DISTRACTED)
-        self.color_drowsy = (80, 80, 240)        # Red (DROWSY)
-        self.color_noface = (150, 150, 150)      # Gray (NO FACE)
-        self.color_panel_bg = (20, 20, 20)       # Dark Gray panel background
+        # Color Palette Definitions (BGR)
+        self.color_success = (0, 255, 0)      # Green
+        self.color_warning = (0, 165, 255)    # Orange
+        self.color_danger = (0, 0, 255)       # Red
+        self.color_neutral = (180, 180, 180)  # Gray
+        self.color_info = (255, 255, 0)       # Cyan
+        self.color_white = (255, 255, 255)
+        self.color_black = (0, 0, 0)
         
-        self.color_bracket = (255, 255, 0)       # Cyan for corners
-        self.color_mesh = (200, 200, 200)        # Gray for outline connection lines
-        self.color_eye = (255, 255, 0)           # Cyan for eye contours
-        self.color_mouth = (0, 165, 255)         # Orange for mouth
+        # Backward compatibility / State-specific aliases
+        self.color_attentive = self.color_success
+        self.color_distracted = self.color_warning
+        self.color_drowsy = self.color_danger
+        self.color_noface = self.color_neutral
+        self.color_panel_bg = (20, 20, 20)
+        
+        self.color_bracket = self.color_info
+        self.color_mesh = self.color_neutral
+        self.color_eye = self.color_info
+        self.color_mouth = self.color_warning
         self.color_nose = (255, 100, 180)        # Pink for nose
         self.color_white = (255, 255, 255)
         
@@ -99,10 +111,18 @@ class AttentionMonitor:
         # EAR Threshold
         self.ear_threshold = 0.20
         
-        # Head Pose Ratio Thresholds
-        self.yaw_left_threshold = 1.45
-        self.yaw_right_threshold = 0.65
-        self.pitch_down_threshold = 1.55
+        # Head Pose Configurable Thresholds (Bug Fix)
+        self.yaw_left_threshold = -0.12
+        self.yaw_right_threshold = 0.12
+        self.pitch_down_threshold = 0.15
+        
+        # Adaptive Calibration variables (Bug Fix)
+        self.calibration_start_time = None
+        self.calibration_done = False
+        self.yaw_history = []
+        self.pitch_history = []
+        self.baseline_yaw = 0.0
+        self.baseline_pitch = 0.0
         
         # Tracked face states
         self.tracked_faces = {}
@@ -188,34 +208,51 @@ class AttentionMonitor:
 
     def process_head_pose(self, landmarks):
         """
-        Estimates head direction based on relative landmark ratios.
+        Estimates head direction based on normalized cheek, eye, forehead, and chin bounds.
         """
-        p_nose = landmarks[1]
-        p_right_cheek = landmarks[234]
-        p_left_cheek = landmarks[454]
-        p_forehead = landmarks[10]
-        p_chin = landmarks[152]
+        nose = landmarks[1]
+        forehead = landmarks[10]
+        chin = landmarks[152]
+        right_cheek = landmarks[234]
+        left_cheek = landmarks[454]
         
-        # Cheek-to-Nose Horizontal Yaw
-        dist_left = np.linalg.norm(p_nose - p_left_cheek)
-        dist_right = np.linalg.norm(p_nose - p_right_cheek)
-        yaw_ratio = dist_left / (dist_right + 1e-6)
+        # Eye centers
+        left_eye_pts = [landmarks[idx] for idx in self.left_eye_indices]
+        left_eye_center = np.mean(left_eye_pts, axis=0)
         
-        # Forehead-to-Chin Vertical Pitch
-        dist_forehead = np.linalg.norm(p_nose - p_forehead)
-        dist_chin = np.linalg.norm(p_nose - p_chin)
-        pitch_ratio = dist_forehead / (dist_chin + 1e-6)
+        right_eye_pts = [landmarks[idx] for idx in self.right_eye_indices]
+        right_eye_center = np.mean(right_eye_pts, axis=0)
         
-        if yaw_ratio > self.yaw_left_threshold:
+        # Calculate raw normalized yaw and pitch
+        face_width = abs(left_cheek[0] - right_cheek[0]) + 1e-6
+        mid_cheek_x = (left_cheek[0] + right_cheek[0]) / 2.0
+        raw_yaw = (nose[0] - mid_cheek_x) / face_width
+        
+        face_height = abs(chin[1] - forehead[1]) + 1e-6
+        eye_y = (left_eye_center[1] + right_eye_center[1]) / 2.0
+        raw_pitch = (nose[1] - eye_y) / face_height
+        
+        # Corrected values based on baseline calibration (if complete)
+        corrected_yaw = raw_yaw - self.baseline_yaw
+        corrected_pitch = raw_pitch - self.baseline_pitch
+        
+        # Classify based on corrected values
+        if corrected_yaw < self.yaw_left_threshold:
             direction = "LEFT"
-        elif yaw_ratio < self.yaw_right_threshold:
+        elif corrected_yaw > self.yaw_right_threshold:
             direction = "RIGHT"
-        elif pitch_ratio > self.pitch_down_threshold:
+        elif corrected_pitch > self.pitch_down_threshold:
             direction = "DOWN"
+        elif self.yaw_left_threshold <= corrected_yaw <= self.yaw_right_threshold and -0.10 <= corrected_pitch <= 0.10:
+            direction = "FORWARD"
         else:
             direction = "FORWARD"
             
-        return direction, yaw_ratio, pitch_ratio
+        # During calibration, force ATTENTIVE by keeping direction as FORWARD
+        if not self.calibration_done:
+            direction = "FORWARD"
+            
+        return direction, corrected_yaw, corrected_pitch
 
     def update_tracked_faces(self, new_landmarks_list):
         """
@@ -224,6 +261,43 @@ class AttentionMonitor:
         current_time = self.get_time()
         updated_tracks = {}
         matched_detections = set()
+        
+        # Baseline calibration collection during the first 5 seconds
+        if not self.calibration_done:
+            if self.calibration_start_time is None:
+                self.calibration_start_time = current_time
+            
+            # If a face is visible, gather its raw coordinates
+            if len(new_landmarks_list) > 0:
+                landmarks = new_landmarks_list[0]
+                
+                nose = landmarks[1]
+                forehead = landmarks[10]
+                chin = landmarks[152]
+                right_cheek = landmarks[234]
+                left_cheek = landmarks[454]
+                
+                face_width = abs(left_cheek[0] - right_cheek[0]) + 1e-6
+                mid_cheek_x = (left_cheek[0] + right_cheek[0]) / 2.0
+                raw_yaw = (nose[0] - mid_cheek_x) / face_width
+                
+                left_eye_pts = [landmarks[idx] for idx in self.left_eye_indices]
+                left_eye_center = np.mean(left_eye_pts, axis=0)
+                right_eye_pts = [landmarks[idx] for idx in self.right_eye_indices]
+                right_eye_center = np.mean(right_eye_pts, axis=0)
+                
+                face_height = abs(chin[1] - forehead[1]) + 1e-6
+                eye_y = (left_eye_center[1] + right_eye_center[1]) / 2.0
+                raw_pitch = (nose[1] - eye_y) / face_height
+                
+                self.yaw_history.append(raw_yaw)
+                self.pitch_history.append(raw_pitch)
+                
+            if current_time - self.calibration_start_time >= 5.0:
+                self.baseline_yaw = np.mean(self.yaw_history) if self.yaw_history else 0.0
+                self.baseline_pitch = np.mean(self.pitch_history) if self.pitch_history else 0.0
+                self.calibration_done = True
+                print(f"[INFO] Calibration complete: baseline_yaw = {self.baseline_yaw:.4f}, baseline_pitch = {self.baseline_pitch:.4f}")
         
         for face_id, state in self.tracked_faces.items():
             best_idx = -1
@@ -266,19 +340,46 @@ class AttentionMonitor:
                     state.is_drowsy = False
                 
                 # Orientation Attention logic (Phase 5)
-                direction, _, _ = self.process_head_pose(landmarks)
+                direction, yaw, pitch = self.process_head_pose(landmarks)
                 state.direction = direction
+                state.yaw = yaw
+                state.pitch = pitch
                 
-                if direction != "FORWARD":
-                    if state.distracted_start_time is None:
-                        state.distracted_start_time = current_time
-                    state.distracted_duration = current_time - state.distracted_start_time
-                    if state.distracted_duration >= 2.0:
-                        state.is_distracted = True
-                else:
+                # Any glance toward FORWARD immediately resets the distracted entry timer
+                if direction == "FORWARD":
                     state.distracted_start_time = None
                     state.distracted_duration = 0.0
-                    state.is_distracted = False
+                
+                if not state.is_distracted:
+                    state.forward_start_time = None
+                    if direction != "FORWARD":
+                        if state.distracted_start_time is None:
+                            state.distracted_start_time = current_time
+                        state.distracted_duration = current_time - state.distracted_start_time
+                        if state.distracted_duration >= 3.0:
+                            state.is_distracted = True
+                    else:
+                        state.distracted_start_time = None
+                        state.distracted_duration = 0.0
+                else:
+                    state.distracted_start_time = None
+                    if direction == "FORWARD":
+                        if state.forward_start_time is None:
+                            state.forward_start_time = current_time
+                        forward_stability_duration = current_time - state.forward_start_time
+                        if forward_stability_duration >= 0.5:
+                            state.is_distracted = False
+                            state.forward_start_time = None
+                            state.distracted_duration = 0.0
+                    else:
+                        state.forward_start_time = None
+                        
+                # Debug logging to console (as requested)
+                forward_stability = 0.0
+                if state.forward_start_time is not None:
+                    forward_stability = current_time - state.forward_start_time
+                print(f"[DEBUG] Yaw={yaw:.2f} Pitch={pitch:.2f} Direction={direction}")
+                print(f"[DEBUG] Forward stability timer={forward_stability:.1f}s")
                 
                 updated_tracks[face_id] = state
                 
@@ -294,8 +395,13 @@ class AttentionMonitor:
             new_state.ear = (left_ear + right_ear) / 2.0
             new_state.ear_history.append(new_state.ear)
             
-            direction, _, _ = self.process_head_pose(landmarks)
+            direction, yaw, pitch = self.process_head_pose(landmarks)
             new_state.direction = direction
+            new_state.yaw = yaw
+            new_state.pitch = pitch
+            
+            print(f"[DEBUG] Yaw={yaw:.2f} Pitch={pitch:.2f} Direction={direction}")
+            print("[DEBUG] Forward stability timer=0.0s")
             
             updated_tracks[self.next_face_id] = new_state
             self.next_face_id += 1
@@ -360,22 +466,23 @@ class AttentionMonitor:
         # 1. Resolve Global Status and Color (Priority logic)
         if num_faces == 0:
             status = "NO FACE DETECTED"
-            status_color = self.color_noface
+            status_color = getattr(self, "color_neutral", (180, 180, 180))
         elif primary_state.is_drowsy:
             status = "DROWSY"
-            status_color = self.color_drowsy
+            status_color = getattr(self, "color_danger", (0, 0, 255))
         elif primary_state.is_distracted:
             status = "DISTRACTED"
-            status_color = self.color_distracted
+            status_color = getattr(self, "color_warning", (0, 165, 255))
         else:
             status = "ATTENTIVE"
-            status_color = self.color_success
+            status_color = getattr(self, "color_success", (0, 255, 0))
             
         self.current_status = status
         
-        # Save screenshot automatically on status change (Phase 9)
+        # Save screenshot automatically on status change (Phase 9 - Optimized)
         if self.current_status != self.prev_status:
-            self.save_screenshot_async(frame, self.current_status.replace(" ", ""))
+            if self.current_status != "ATTENTIVE":
+                self.save_screenshot_async(frame, self.current_status.replace(" ", ""))
             self.prev_status = self.current_status
             
         # Blinking logic for DROWSY state
@@ -409,13 +516,20 @@ class AttentionMonitor:
                 cv2.LINE_AA
             )
             
-        # C. Top Right Panel: Head Direction
-        direction_text = "DIR: FORWARD"
+        # C. Top Right Panel: Head Direction & Debugging (Yaw/Pitch)
+        direction_text = "Direction: FORWARD"
+        yaw_val = 0.0
+        pitch_val = 0.0
         if num_faces > 0 and primary_state is not None:
-            direction_text = f"DIR: {primary_state.direction}"
+            direction_text = f"Direction: {primary_state.direction}"
+            yaw_val = primary_state.yaw
+            pitch_val = primary_state.pitch
             
-        self.draw_panel(frame, (w - 180, 10), (w - 10, 55), self.color_panel_bg, status_color)
-        cv2.putText(frame, direction_text, (w - 165, 37), cv2.FONT_HERSHEY_SIMPLEX, 0.5, self.color_white, 1, cv2.LINE_AA)
+        self.draw_panel(frame, (w - 180, 10), (w - 10, 105), self.color_panel_bg, status_color)
+        cv2.putText(frame, f"Yaw: {yaw_val:.2f}", (w - 170, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.45, self.color_white, 1, cv2.LINE_AA)
+        cv2.putText(frame, f"Pitch: {pitch_val:.2f}", (w - 170, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.45, self.color_white, 1, cv2.LINE_AA)
+        cv2.putText(frame, direction_text, (w - 170, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.45, self.color_white, 1, cv2.LINE_AA)
+        cv2.putText(frame, f"Status: {status}", (w - 170, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.45, status_color, 1, cv2.LINE_AA)
         
         # D. Bottom Left Panel: EAR and Closed Eyes Duration
         self.draw_panel(frame, (10, h - 65), (180, h - 10), self.color_panel_bg, status_color)
@@ -599,15 +713,15 @@ class AttentionMonitor:
         cv2.destroyAllWindows()
 
 
-def make_mock_landmarks(yaw=1.0, pitch=1.1, ear=0.3):
+def make_mock_landmarks(yaw=0.0, pitch=0.0, ear=0.3):
     """
     Generates simulated Face Mesh coordinates targeting the desired metrics.
     """
     landmarks = np.zeros((468, 3))
     
-    # Target centroid positions based on Yaw & Pitch ratios
-    x_nose = (0.7 + 0.3 * yaw) / (1.0 + yaw)
-    y_nose = (0.2 + 0.8 * pitch) / (1.0 + pitch)
+    # Target centroid positions based on Yaw & Pitch
+    x_nose = 0.5 + yaw * 0.4
+    y_nose = 0.5 + pitch * 0.6
     
     landmarks[1] = [x_nose, y_nose, 0.0]  # Nose
     landmarks[234] = [0.3, 0.5, 0.0]      # Right Cheek
@@ -692,30 +806,34 @@ def run_tests():
             
         return num_faces, primary_state, status
 
+    # Step 0: Run 5-second calibration phase
+    print("[TEST] Running 5-second baseline calibration...")
+    simulate_scenario(lambda: [make_mock_landmarks(yaw=0.0, pitch=0.0, ear=0.3)], num_frames=150)
+
     results = {}
 
     # Scenario 1: User looks forward (ATTENTIVE)
     print("[TEST] Running Scenario 1: User looking forward...")
-    _, _, status = simulate_scenario(lambda: [make_mock_landmarks(yaw=1.0, pitch=1.1, ear=0.3)], num_frames=10)
+    _, _, status = simulate_scenario(lambda: [make_mock_landmarks(yaw=0.0, pitch=0.0, ear=0.3)], num_frames=40)
     results["attentive"] = (status == "ATTENTIVE")
 
-    # Scenario 2: User looks left for 2.5 seconds (DISTRACTED)
-    print("[TEST] Running Scenario 2: User looks left for 2.5s...")
-    _, _, status = simulate_scenario(lambda: [make_mock_landmarks(yaw=2.0, pitch=1.1, ear=0.3)], num_frames=75)
+    # Scenario 2: User looks left for 3.33 seconds (DISTRACTED)
+    print("[TEST] Running Scenario 2: User looks left for 3.33s...")
+    _, _, status = simulate_scenario(lambda: [make_mock_landmarks(yaw=-0.18, pitch=0.0, ear=0.3)], num_frames=100)
     results["distracted_left"] = (status == "DISTRACTED")
 
-    # Scenario 3: User looks down for 2.5 seconds (DISTRACTED)
+    # Scenario 3: User looks down for 3.33 seconds (DISTRACTED)
     # Reset
-    simulate_scenario(lambda: [make_mock_landmarks(yaw=1.0, pitch=1.1, ear=0.3)], num_frames=10)
-    print("[TEST] Running Scenario 3: User looks down for 2.5s...")
-    _, _, status = simulate_scenario(lambda: [make_mock_landmarks(yaw=1.0, pitch=2.0, ear=0.3)], num_frames=75)
+    simulate_scenario(lambda: [make_mock_landmarks(yaw=0.0, pitch=0.0, ear=0.3)], num_frames=40)
+    print("[TEST] Running Scenario 3: User looks down for 3.33s...")
+    _, _, status = simulate_scenario(lambda: [make_mock_landmarks(yaw=0.0, pitch=0.18, ear=0.3)], num_frames=100)
     results["distracted_down"] = (status == "DISTRACTED")
 
     # Scenario 4: Eyes closed for 2.5 seconds (DROWSY)
     # Reset
-    simulate_scenario(lambda: [make_mock_landmarks(yaw=1.0, pitch=1.1, ear=0.3)], num_frames=10)
+    simulate_scenario(lambda: [make_mock_landmarks(yaw=0.0, pitch=0.0, ear=0.3)], num_frames=40)
     print("[TEST] Running Scenario 4: Eyes closed for 2.5s...")
-    _, _, status = simulate_scenario(lambda: [make_mock_landmarks(yaw=1.0, pitch=1.1, ear=0.1)], num_frames=75)
+    _, _, status = simulate_scenario(lambda: [make_mock_landmarks(yaw=0.0, pitch=0.0, ear=0.1)], num_frames=75)
     results["drowsy"] = (status == "DROWSY")
 
     # Scenario 5: User leaves frame (NO FACE DETECTED)
@@ -725,7 +843,7 @@ def run_tests():
 
     # Scenario 6: User returns to frame (ATTENTIVE)
     print("[TEST] Running Scenario 6: User returns to frame...")
-    _, _, status = simulate_scenario(lambda: [make_mock_landmarks(yaw=1.0, pitch=1.1, ear=0.3)], num_frames=10)
+    _, _, status = simulate_scenario(lambda: [make_mock_landmarks(yaw=0.0, pitch=0.0, ear=0.3)], num_frames=40)
     results["return"] = (status == "ATTENTIVE")
 
     # Print out checklists

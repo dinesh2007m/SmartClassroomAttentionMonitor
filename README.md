@@ -179,12 +179,6 @@ python model.py
 
 ---
 
-## 🖼️ Screenshots
-
-![Attentive Mode](screenshots/attentive.png)
-![Distracted Mode](screenshots/distracted.png)
-![Drowsy Mode](screenshots/drowsy.png)
-![No Face Detected](screenshots/no_face.png)
 
 ---
 
